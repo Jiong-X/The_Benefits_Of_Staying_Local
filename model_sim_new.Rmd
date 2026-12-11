@@ -1,0 +1,447 @@
+---
+title: "Average Errors Across 40 Steps by Condition (Single-Slider Controller)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries}
+library(tidyverse)
+```
+
+---
+
+## Participant errors
+
+```{r load-data}
+data_by_trial <- read_csv("data/data_by_trial.csv")
+
+data_by_trial$error <- ifelse(
+  data_by_trial$results_z_val >= (data_by_trial$results_rewards - 15) &
+  data_by_trial$results_z_val <= (data_by_trial$results_rewards + 15),
+  0,
+  pmin(
+    abs(data_by_trial$results_z_val - (data_by_trial$results_rewards + 15)),
+    abs(data_by_trial$results_z_val - (data_by_trial$results_rewards - 15))
+  )
+)
+```
+
+```{r prepare-participant-data}
+data_by_condition <- read_csv("data/data_by_condition.csv")
+
+condition_labels <- c(
+  "1" = "Linear / Additive",
+  "2" = "Exponential / Additive",
+  "3" = "Quadratic / Additive",
+  "4" = "Linear / Multiplicative",
+  "5" = "Exponential / Multiplicative",
+  "6" = "Quadratic / Multiplicative"
+)
+
+mean_scores <- data_by_condition %>%
+  group_by(results_condition = cond_order) %>%
+  summarise(mean_score = mean(Rewards, na.rm = TRUE), .groups = "drop") %>%
+  mutate(condition = factor(results_condition, levels = 1:6, labels = condition_labels),
+         label     = paste0("Mean score: ", round(mean_score, 1)))
+
+avg_errors <- data_by_trial %>%
+  filter(!is.na(error), !is.na(results_condition), !is.na(results_counts)) %>%
+  filter(results_counts >= 1 & results_counts <= 40) %>%
+  mutate(condition = factor(results_condition, levels = 1:6, labels = condition_labels)) %>%
+  group_by(condition, step = results_counts) %>%
+  summarise(
+    mean_error = mean(error, na.rm = TRUE),
+    se         = sd(error, na.rm = TRUE) / sqrt(n()),
+    .groups    = "drop"
+  )
+```
+
+---
+
+## Simulation functions
+
+```{r sim-helpers}
+targets_raw <- data_by_trial[data_by_trial$upi == "ijrtxwknhm" & data_by_trial$cond == 1, ]
+targets_raw <- targets_raw[order(as.numeric(targets_raw$results_counts)), ]
+targets <- round(targets_raw[
+  as.numeric(targets_raw$results_counts) >= 1 &
+  as.numeric(targets_raw$results_counts) <= 40, ]$results_rewards)
+
+step_error <- function(z, targets) {
+  ifelse(
+    z >= targets - 15 & z <= targets + 15,
+    0,
+    pmin(abs(z - (targets + 15)), abs(z - (targets - 15)))
+  )
+}
+
+nearest_target <- function(current_z, target) {
+  if (current_z < target - 15) return(target - 15)
+  if (current_z > target + 15) return(target + 15)
+  return(current_z)
+}
+
+slope_approximate <- function(slope, inputs, outputs) {
+  data_1 <- inputs[[1]]; data_2 <- inputs[[2]]
+  x_diff <- data_2[[1]] - data_1[[1]]
+  y_diff <- data_2[[2]] - data_1[[2]]
+  z_diff <- outputs[[2]] - outputs[[1]]
+  if (z_diff != 0) {
+    if (x_diff != 0 && y_diff != 0) {
+      total_abs <- abs(x_diff) + abs(y_diff)
+      slope[[1]] <- z_diff * sign(x_diff) / total_abs
+      slope[[2]] <- z_diff * sign(y_diff) / total_abs
+    } else if (x_diff != 0) {
+      slope[[1]] <- z_diff / x_diff
+    } else if (y_diff != 0) {
+      slope[[2]] <- z_diff / y_diff
+    }
+  }
+  slope
+}
+
+# Single-slider controller: tries x alone; if x hits a boundary, pushes x to
+# that boundary and uses y to cover the remaining correction.
+linear_controller <- function(slope, current_action, current_z, target_z) {
+  change <- target_z - current_z
+  lo <- 0; hi <- 300
+
+  if (slope[[1]] != 0 & slope[[2]] != 0) {
+    new_x <- current_action[[1]] + change / slope[[1]]
+    if (new_x >= lo & new_x <= hi) {
+      action <- c(new_x, current_action[[2]])
+    } else {
+      x_clamped <- ifelse(change / slope[[1]] > 0, hi, lo)
+      z_from_x  <- (x_clamped - current_action[[1]]) * slope[[1]]
+      remaining <- change - z_from_x
+      new_y     <- pmin(pmax(current_action[[2]] + remaining / slope[[2]], lo), hi)
+      action    <- c(x_clamped, new_y)
+    }
+  } else if (slope[[1]] != 0) {
+    new_x  <- pmin(pmax(current_action[[1]] + change / slope[[1]], lo), hi)
+    action <- c(new_x, current_action[[2]])
+  } else if (slope[[2]] != 0) {
+    new_y  <- pmin(pmax(current_action[[2]] + change / slope[[2]], lo), hi)
+    action <- c(current_action[[1]], new_y)
+  } else {
+    action <- c(current_action[[1]], current_action[[2]])
+  }
+
+  round(action)
+}
+```
+
+```{r sim-functions}
+run_sim <- function(f_true, tgt_mode = "centre") {
+  x <- numeric(40); y <- numeric(40); z <- numeric(40); z_true <- numeric(40)
+  x[1] <- round(runif(1)*300); y[1] <- round(runif(1)*300)
+  repeat { x[2] <- round(runif(1)*300); if (x[2] != x[1]) break }; y[2] <- y[1]
+  z_true[1] <- f_true(x[1], y[1]); z[1] <- round(z_true[1])
+  z_true[2] <- f_true(x[2], y[2]); z[2] <- round(z_true[2])
+  slope <- c(1, 1)
+  for (s in 3:40) {
+    slope <- slope_approximate(slope, list(list(x[s-2],y[s-2]), list(x[s-1],y[s-1])),
+                                      list(z_true[s-2], z_true[s-1]))
+    tgt <- if (tgt_mode == "centre") targets[s] else nearest_target(z[s-1], targets[s])
+    action <- linear_controller(slope, list(x[s-1],y[s-1]), z_true[s-1], tgt)
+    x[s] <- action[[1]]; y[s] <- action[[2]]
+    if (x[s] == x[s-1] && y[s] == y[s-1] && tgt != z[s-1]) {
+      repeat { x[s] <- round(runif(1) * 300); if (x[s] != x[s-1]) break }
+    }
+    z_true[s] <- f_true(x[s], y[s])
+    z[s]      <- round(z_true[s])
+  }
+  step_error(z, targets)
+}
+
+f_linear     <- function(x, y) 0.5*x + 0.5*y
+f_exp        <- function(x, y) 1.017^x + 1.017^y
+f_quad       <- function(x, y) (0.091*x-15)^2 + (0.091*y-15)^2
+f_linear_pro <- function(x, y) 0.056*x * 0.056*y
+f_exp_pro    <- function(x, y) 1.01^x * 1.01^y
+f_quad_pro   <- function(x, y) ((-4.17/150)*x+4.17)^2 * ((-4.17/150)*y+4.17)^2
+
+run_linear_simulation     <- function() run_sim(f_linear)
+run_exp_simulation        <- function() run_sim(f_exp)
+run_quad_simulation       <- function() run_sim(f_quad)
+run_linear_pro_simulation <- function() run_sim(f_linear_pro)
+run_exp_pro_simulation    <- function() run_sim(f_exp_pro)
+run_quad_pro_simulation   <- function() run_sim(f_quad_pro)
+```
+
+```{r sim-functions-boundary}
+run_linear_simulation_b     <- function() run_sim(f_linear,     "boundary")
+run_exp_simulation_b        <- function() run_sim(f_exp,        "boundary")
+run_quad_simulation_b       <- function() run_sim(f_quad,       "boundary")
+run_linear_pro_simulation_b <- function() run_sim(f_linear_pro, "boundary")
+run_exp_pro_simulation_b    <- function() run_sim(f_exp_pro,    "boundary")
+run_quad_pro_simulation_b   <- function() run_sim(f_quad_pro,   "boundary")
+```
+
+```{r sim-functions-baseline}
+run_baseline_simulation <- function(f_true) {
+  z <- round(vapply(1:40, function(s) {
+    f_true(round(runif(1) * 300), round(runif(1) * 300))
+  }, numeric(1)))
+  step_error(z, targets)
+}
+
+run_linear_simulation_bl     <- function() run_baseline_simulation(f_linear)
+run_exp_simulation_bl        <- function() run_baseline_simulation(f_exp)
+run_quad_simulation_bl       <- function() run_baseline_simulation(f_quad)
+run_linear_pro_simulation_bl <- function() run_baseline_simulation(f_linear_pro)
+run_exp_pro_simulation_bl    <- function() run_baseline_simulation(f_exp_pro)
+run_quad_pro_simulation_bl   <- function() run_baseline_simulation(f_quad_pro)
+```
+
+```{r run-sims}
+set.seed(42)
+n_runs <- 100
+
+sim_list <- list(
+  "Linear / Additive"            = replicate(n_runs, run_linear_simulation()),
+  "Exponential / Additive"       = replicate(n_runs, run_exp_simulation()),
+  "Quadratic / Additive"         = replicate(n_runs, run_quad_simulation()),
+  "Linear / Multiplicative"      = replicate(n_runs, run_linear_pro_simulation()),
+  "Exponential / Multiplicative" = replicate(n_runs, run_exp_pro_simulation()),
+  "Quadratic / Multiplicative"   = replicate(n_runs, run_quad_pro_simulation())
+)
+
+sim_list_b <- list(
+  "Linear / Additive"            = replicate(n_runs, run_linear_simulation_b()),
+  "Exponential / Additive"       = replicate(n_runs, run_exp_simulation_b()),
+  "Quadratic / Additive"         = replicate(n_runs, run_quad_simulation_b()),
+  "Linear / Multiplicative"      = replicate(n_runs, run_linear_pro_simulation_b()),
+  "Exponential / Multiplicative" = replicate(n_runs, run_exp_pro_simulation_b()),
+  "Quadratic / Multiplicative"   = replicate(n_runs, run_quad_pro_simulation_b())
+)
+
+sim_errors <- imap_dfr(sim_list, function(mat, cond_name) {
+  tibble(condition = cond_name, step = 1:40, mean_error = rowMeans(mat))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+
+sim_errors_b <- imap_dfr(sim_list_b, function(mat, cond_name) {
+  tibble(condition = cond_name, step = 1:40, mean_error = rowMeans(mat))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+
+sim_scores <- imap_dfr(sim_list, function(mat, cond_name) {
+  tibble(condition = cond_name, mean_score = mean(colSums(mat == 0)))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+
+sim_scores_b <- imap_dfr(sim_list_b, function(mat, cond_name) {
+  tibble(condition = cond_name, mean_score_b = mean(colSums(mat == 0)))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+
+sim_list_bl <- list(
+  "Linear / Additive"            = replicate(n_runs, run_linear_simulation_bl()),
+  "Exponential / Additive"       = replicate(n_runs, run_exp_simulation_bl()),
+  "Quadratic / Additive"         = replicate(n_runs, run_quad_simulation_bl()),
+  "Linear / Multiplicative"      = replicate(n_runs, run_linear_pro_simulation_bl()),
+  "Exponential / Multiplicative" = replicate(n_runs, run_exp_pro_simulation_bl()),
+  "Quadratic / Multiplicative"   = replicate(n_runs, run_quad_pro_simulation_bl())
+)
+
+sim_errors_bl <- imap_dfr(sim_list_bl, function(mat, cond_name) {
+  tibble(condition = cond_name, step = 1:40, mean_error = rowMeans(mat))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+
+sim_scores_bl <- imap_dfr(sim_list_bl, function(mat, cond_name) {
+  tibble(condition = cond_name, mean_score_bl = mean(colSums(mat == 0)))
+}) %>% mutate(condition = factor(condition, levels = condition_labels))
+```
+
+---
+
+## Bar plot: mean scores by condition
+
+```{r bar-plot, fig.width=10, fig.height=5}
+part_scores <- data_by_condition %>%
+  group_by(condition = factor(cond_order, levels = 1:6, labels = condition_labels)) %>%
+  summarise(mean_score = mean(Rewards, na.rm = TRUE),
+            ci         = qt(0.975, df = n() - 1) * sd(Rewards, na.rm = TRUE) / sqrt(n()),
+            .groups    = "drop")
+
+scores_combined <- part_scores %>%
+  select(condition, part = mean_score) %>%
+  left_join(sim_scores    %>% select(condition, centre   = mean_score),    by = "condition") %>%
+  left_join(sim_scores_b  %>% select(condition, boundary = mean_score_b),  by = "condition") %>%
+  left_join(sim_scores_bl %>% select(condition, baseline = mean_score_bl), by = "condition")
+
+r_centre   <- cor(scores_combined$part, scores_combined$centre)
+r_boundary <- cor(scores_combined$part, scores_combined$boundary)
+r_baseline <- cor(scores_combined$part, scores_combined$baseline)
+
+model_points <- bind_rows(
+  sim_scores    %>% mutate(model = "Centre-seeking"),
+  sim_scores_b  %>% rename(mean_score = mean_score_b)  %>% mutate(model = "Boundary-seeking"),
+  sim_scores_bl %>% rename(mean_score = mean_score_bl) %>% mutate(model = "Baseline (random)")
+)
+
+ggplot(part_scores, aes(x = condition, y = mean_score)) +
+  geom_col(aes(fill = condition), alpha = 0.6, width = 0.6) +
+  geom_errorbar(aes(ymin = mean_score - ci, ymax = mean_score + ci),
+                width = 0.25, linewidth = 0.7) +
+  geom_point(
+    data = model_points,
+    aes(x = condition, y = mean_score, shape = model, colour = model),
+    size = 4, fill = "white", stroke = 1.2,
+    position = position_dodge(width = 0.5)
+  ) +
+  scale_fill_brewer(palette = "Dark2") +
+  scale_shape_manual(name = "Model", values = c("Centre-seeking" = 21, "Boundary-seeking" = 24, "Baseline (random)" = 22)) +
+  scale_colour_manual(name = "Model", values = c("Centre-seeking" = "#E69F00", "Boundary-seeking" = "#0072B2", "Baseline (random)" = "#999999")) +
+  scale_x_discrete(labels = function(x) str_wrap(x, width = 12)) +
+  labs(
+    title    = "Mean Score by Condition",
+    subtitle = paste0(
+      "Centre-seeking: r = ",    round(r_centre,   2),
+      "   Boundary-seeking: r = ", round(r_boundary, 2),
+      "   Baseline: r = ",         round(r_baseline, 2)
+    ),
+    x     = NULL,
+    y     = "Mean Score (hits out of 40)",
+    fill  = "Condition",
+    shape = "Model"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    plot.title      = element_text(face = "bold"),
+    plot.subtitle   = element_text(colour = "grey30", size = 11),
+    axis.text.x     = element_text(size = 9)
+  ) +
+  guides(fill = "none")
+```
+
+## Correlations between model and participant scores
+
+```{r correlations}
+cat("Correlation — participants vs centre-seeking model:   r =", round(r_centre,   3), "\n")
+cat("Correlation — participants vs boundary-seeking model: r =", round(r_boundary, 3), "\n")
+cat("Correlation — participants vs baseline (random):      r =", round(r_baseline, 3), "\n")
+```
+
+---
+
+## Error curves
+
+```{r plot-base}
+score_labels_centre <- left_join(
+  mean_scores %>% select(condition, part_score = mean_score),
+  sim_scores,
+  by = "condition"
+) %>%
+  mutate(label = paste0("Participants: ", round(part_score, 1),
+                        "\nCentre model: ", round(mean_score, 1)))
+
+score_labels_boundary <- left_join(
+  mean_scores %>% select(condition, part_score = mean_score),
+  sim_scores_b,
+  by = "condition"
+) %>%
+  mutate(label = paste0("Participants: ", round(part_score, 1),
+                        "\nBoundary model: ", round(mean_score_b, 1)))
+
+base_plot <- function(model_errors, score_labels, subtitle) {
+  ggplot() +
+    geom_ribbon(
+      data = avg_errors,
+      aes(x = step, ymin = mean_error - se, ymax = mean_error + se, fill = condition),
+      alpha = 0.15
+    ) +
+    geom_line(
+      data = avg_errors,
+      aes(x = step, y = mean_error, colour = condition),
+      linewidth = 0.9
+    ) +
+    geom_line(
+      data = sim_errors_bl,
+      aes(x = step, y = mean_error, colour = condition),
+      linewidth = 0.6, linetype = "dotted"
+    ) +
+    geom_line(
+      data = model_errors,
+      aes(x = step, y = mean_error, colour = condition),
+      linewidth = 0.8, linetype = "dashed"
+    ) +
+    geom_text(
+      data = score_labels,
+      aes(label = label),
+      x = 1, y = Inf, hjust = 0, vjust = 1.3,
+      colour = "grey30", size = 3.2, lineheight = 1.3, inherit.aes = FALSE
+    ) +
+    scale_x_continuous(breaks = seq(0, 40, by = 5)) +
+    scale_colour_brewer(palette = "Dark2") +
+    scale_fill_brewer(palette = "Dark2") +
+    facet_wrap(~ condition, ncol = 3) +
+    labs(
+      title    = "Average Error Across 40 Steps by Condition",
+      subtitle = subtitle,
+      x        = "Step",
+      y        = "Mean Error (distance from target region)"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      legend.position = "none",
+      plot.title      = element_text(face = "bold"),
+      plot.subtitle   = element_text(colour = "grey40"),
+      strip.text      = element_text(face = "bold")
+    )
+}
+```
+
+```{r plot-centre, fig.width=12, fig.height=8}
+base_plot(sim_errors, score_labels_centre,
+          "Solid = participants  |  Dashed = centre-seeking model  |  Dotted = baseline (random)")
+```
+
+```{r plot-boundary, fig.width=12, fig.height=8}
+base_plot(sim_errors_b, score_labels_boundary,
+          "Solid = participants  |  Dashed = boundary-seeking model  |  Dotted = baseline (random)")
+```
+```{r participant-level-correlation}
+part_with_pred <- data_by_condition %>%
+  mutate(condition = factor(cond_order, levels = 1:6, labels = condition_labels)) %>%
+  left_join(sim_scores   %>% rename(pred_centre   = mean_score),   by = "condition") %>%
+  left_join(sim_scores_b %>% rename(pred_boundary = mean_score_b), by = "condition") %>%
+  filter(!is.na(Rewards))
+
+ct_centre   <- cor.test(part_with_pred$Rewards, part_with_pred$pred_centre)
+ct_boundary <- cor.test(part_with_pred$Rewards, part_with_pred$pred_boundary)
+
+fmt_p <- function(p) if (p < .001) "p < .001" else sprintf("p = %.4f", p)
+
+annot_df <- tibble(
+  model = c("Centre-seeking", "Boundary-seeking"),
+  label = c(
+    sprintf("r = %.3f\n%s", ct_centre$estimate,   fmt_p(ct_centre$p.value)),
+    sprintf("r = %.3f\n%s", ct_boundary$estimate, fmt_p(ct_boundary$p.value))
+  )
+)
+
+part_with_pred %>%
+  pivot_longer(c(pred_centre, pred_boundary), names_to = "model", values_to = "pred_score") %>%
+  mutate(model = recode(model,
+    pred_centre   = "Centre-seeking",
+    pred_boundary = "Boundary-seeking"
+  )) %>%
+  ggplot(aes(x = pred_score, y = Rewards)) +
+  geom_jitter(alpha = 0.3, width = 0.2, height = 0, size = 1.5, colour = "#0072B2") +
+  geom_smooth(method = "lm", se = TRUE, colour = "#D55E00") +
+  geom_text(data = annot_df, aes(label = label),
+            x = Inf, y = -Inf, hjust = 1.1, vjust = -0.5,
+            size = 3.5, inherit.aes = FALSE) +
+  facet_wrap(~ model) +
+  labs(
+    title = "Participant-level: Actual vs Model-Predicted Score",
+    x     = "Model-predicted mean score (for condition)",
+    y     = "Participant actual score"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"),
+        strip.text = element_text(face = "bold"))
+```
+
