@@ -11,6 +11,10 @@ on projecting a locally linear monotonic relationship, while also taking control
 adjust one variable rather than both relative to their previous action. We suggest that this allows for robust performance even
 when interacting with nonlinear non-monotonic functions.
 
+# Task Interface
+  <td><img src="./assets/task_interface.png" width="250">
+      <sub>Linear Sum</sub>    
+  </td>
 # Demo Trajectory
 Each heatmap corresponds to the action space for a certain generative function. The regions highlighted in yellow are actions that 
 produce rewarding actions at the given timestep. The locations of arrowheads represent the actions selected by the participant at 
