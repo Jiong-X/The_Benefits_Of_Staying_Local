@@ -12,7 +12,7 @@ adjust one variable rather than both relative to their previous action. We sugge
 when interacting with nonlinear non-monotonic functions.
 
 # Task Interface
-  <td><img src="./assets/Task Interface.png" width="250">
+  <td><img src="./assets/Task Interface.png" width="750">
       <sub>Linear Sum</sub>    
   </td>
 # Demo Trajectory
