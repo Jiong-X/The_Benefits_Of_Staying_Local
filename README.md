@@ -13,7 +13,6 @@ when interacting with nonlinear non-monotonic functions.
 
 # Task Interface
   <td><img src="./assets/Task Interface.png" width="750">
-      <sub>Task Interface</sub>    
   </td>
   
 # Demo Trajectory
