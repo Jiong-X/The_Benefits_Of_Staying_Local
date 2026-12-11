@@ -13,8 +13,9 @@ when interacting with nonlinear non-monotonic functions.
 
 # Task Interface
   <td><img src="./assets/Task Interface.png" width="750">
-      <sub>Linear Sum</sub>    
+      <sub>Task Interface</sub>    
   </td>
+  
 # Demo Trajectory
 Each heatmap corresponds to the action space for a certain generative function. The regions highlighted in yellow are actions that 
 produce rewarding actions at the given timestep. The locations of arrowheads represent the actions selected by the participant at 
