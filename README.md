@@ -14,6 +14,7 @@ when interacting with nonlinear non-monotonic functions.
 # Task Interface
   <td><img src="./assets/Task Interface.png" width="750">
   </td>
+  The task can be accessed here https://eco.ppls.ed.ac.uk/~s1915883/Experiment1/control_2025.html
   
 # Demo Trajectory
 Each heatmap corresponds to the action space for a certain generative function. The regions highlighted in yellow are actions that 
