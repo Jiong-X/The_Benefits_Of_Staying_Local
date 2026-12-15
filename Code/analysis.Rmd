@@ -1,0 +1,494 @@
+---
+title: "The Benefits of Staying Local — Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+---
+
+# 1. Setup
+
+```{r libraries}
+library(tidyverse)
+library(lme4)
+library(lmerTest)
+library(afex)
+library(car)
+library(effectsize)
+library(kableExtra)
+library(simr)
+```
+
+```{r load-data}
+data_by_trial       <- read_csv("data/data_by_trial.csv")
+data_by_participant <- read_csv("data/data_by_participant.csv")
+data_by_condition   <- read_csv("data/data_by_condition.csv")
+
+# drop fully-empty columns
+data_by_trial <- data_by_trial[, colSums(!is.na(data_by_trial)) > 0]
+```
+
+```{r feature-engineering}
+# binary hit indicator
+data_by_trial$reward <- with(data_by_trial,
+  ifelse(
+    results_counts != 0 &
+    results_cum_bonus > dplyr::lag(results_cum_bonus, default = first(results_cum_bonus)),
+    1, 0
+  )
+)
+
+# linearity flag
+data_by_trial$linearity <- ifelse(data_by_trial$cond %in% c(1, 4), 1, 0)
+
+# participant-level prediction errors (summed across conditions, scaled)
+data_by_participant$prediction_errors <- NA
+for (i in seq_len(nrow(data_by_participant))) {
+  conditions <- data_by_condition[data_by_condition$upi == data_by_participant$upi[i], ]
+  data_by_participant$prediction_errors[i] <- sum(conditions$predictions) / 30
+}
+
+# one-slider proportion
+data_by_participant$one_slider_prop <-
+  data_by_participant$num_one_slider /
+  (data_by_participant$num_two_sliders + data_by_participant$num_one_slider)
+```
+
+---
+
+# 2. Experimental design
+
+```{r condition-table}
+condition_table <- data.frame(
+  Condition        = paste("Condition", 1:6),
+  `Function Type`  = c("Linear", "Exponential", "Quadratic", "Linear", "Exponential", "Quadratic"),
+  Linearity        = c("Linear", "Nonlinear", "Nonlinear", "Linear", "Nonlinear", "Nonlinear"),
+  Monotonicity     = c("Monotonic", "Monotonic", "Nonmonotonic", "Monotonic", "Monotonic", "Nonmonotonic"),
+  `Combination Rule` = c("Additive", "Additive", "Additive", "Multiplicative", "Multiplicative", "Multiplicative"),
+  check.names = FALSE
+)
+
+condition_table %>%
+  kable(format = "html", align = "c") %>%
+  add_header_above(c("Overview of Experimental Conditions" = 5), bold = TRUE, align = "c") %>%
+  kable_styling(full_width = FALSE, font_size = 15, bootstrap_options = "striped") %>%
+  row_spec(0, bold = TRUE)
+```
+
+---
+
+# 3. Participants
+
+```{r demographics}
+data_by_participant$age <- as.numeric(data_by_participant$age)
+
+cat("N =",          nrow(data_by_participant),                          "\n")
+cat("Mean age =",   round(mean(data_by_participant$age, na.rm = TRUE), 1), "\n")
+cat("SD age =",     round(sd(data_by_participant$age,   na.rm = TRUE), 1), "\n")
+cat("Female =",     nrow(data_by_participant[data_by_participant$gender == "female", ]), "\n")
+```
+
+```{r score-distribution, fig.width=7, fig.height=4}
+ggplot(data_by_participant, aes(x = score)) +
+  geom_histogram(bins = 30, fill = "lightblue", colour = "black", alpha = 0.7) +
+  xlim(0, 240) +
+  labs(title = "Distribution of Total Scores", x = "Score", y = "Count") +
+  theme_minimal(base_size = 13)
+```
+
+---
+
+# 4. Rewards by condition
+
+## 4.1 Rewards plot
+
+```{r rewards-plot, fig.width=10, fig.height=5}
+# baseline and LLC reference points — values sourced from Sim.Rmd
+baseline_vals <- data.frame(
+  x   = 1:6,
+  y   = c(baseline_linear, baseline_exp, baseline_quad,
+          baseline_linear_pro, baseline_exp_pro, baseline_quad_pro),
+  ref = "Baseline"
+)
+
+llc_vals <- data.frame(
+  x   = 1:6,
+  y   = c(linear_rewards, exp_rewards, quad_rewards,
+          linear_pro_rewards, exp_pro_rewards, quad_pro_rewards),
+  ref = "Local Linear Controller"
+)
+
+ref_points <- rbind(baseline_vals, llc_vals)
+
+cond_labels <- c(
+  "Linear ×\nAdditive", "Exponential ×\nAdditive", "Quadratic ×\nAdditive",
+  "Linear ×\nMultiplicative", "Exponential ×\nMultiplicative", "Quadratic ×\nMultiplicative"
+)
+
+ggplot(data_by_condition, aes(x = cond_order, y = Rewards, group = cond_order)) +
+  geom_boxplot(alpha = 1, fill = "white", outlier.shape = NA) +
+  geom_jitter(width = 0.2, alpha = 0.6, size = 1.5, colour = "lightgreen") +
+  geom_point(
+    data = ref_points,
+    aes(x = x, y = y, shape = ref, fill = ref),
+    size = 5, inherit.aes = FALSE
+  ) +
+  scale_shape_manual(name = "Reference",
+    values = c("Baseline" = 21, "Local Linear Controller" = 22)) +
+  scale_fill_manual(name = "Reference",
+    values = c("Baseline" = "pink", "Local Linear Controller" = "lightblue")) +
+  scale_x_continuous(breaks = 1:6, labels = cond_labels) +
+  labs(title = "Rewards across Conditions", x = "Condition", y = "Rewards") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "right") +
+  guides(colour = "none")
+```
+
+## 4.2 Descriptives
+
+```{r rewards-descriptives}
+data_by_condition %>%
+  group_by(cond_order) %>%
+  summarise(
+    Mean = round(mean(Rewards, na.rm = TRUE), 2),
+    SD   = round(sd(Rewards,   na.rm = TRUE), 2),
+    n    = n()
+  ) %>%
+  kable(format = "html", caption = "Mean rewards per condition") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = "striped")
+```
+
+## 4.2 Mixed model: linearity × combination rule
+
+```{r mixed-model-rewards}
+data_by_condition$cond_order <- as.factor(data_by_condition$cond_order)
+
+model_main <- lmer(Rewards ~ linearity * interaction + (1 | upi), data = data_by_condition)
+summary(model_main)
+standardize_parameters(model_main)
+eta_squared(model_main)
+confint(model_main, method = "profile")
+```
+
+```{r model-comparison}
+model_full        <- lmer(Rewards ~ linearity + monotonicity + interaction + (1 | upi), data = data_by_condition)
+model_interaction <- lmer(Rewards ~ linearity * interaction + monotonicity + (1 | upi), data = data_by_condition)
+model_linearity   <- lmer(Rewards ~ linearity + (1 | upi), data = data_by_condition)
+
+anova(model_linearity, model_interaction)
+anova(model_full,      model_interaction)
+```
+
+## 4.3 T-tests versus baseline
+
+```{r baseline-values}
+baseline_lookup <- c(
+  "1" = 4.21, "2" = 3.82, "3" = 3.97,
+  "4" = 3.80, "5" = 3.16, "6" = 2.32
+)
+
+condition_names <- c(
+  "Linear × Additive", "Exponential × Additive", "Quadratic × Additive",
+  "Linear × Multiplicative", "Exponential × Multiplicative", "Quadratic × Multiplicative"
+)
+```
+
+```{r t-tests-baseline}
+t_test_summary <- map_dfr(1:6, function(cond) {
+  subset_data <- data_by_condition %>% filter(cond_order == cond)
+  tt <- t.test(subset_data$Rewards, mu = baseline_lookup[cond], alternative = "greater")
+  tibble(
+    Condition        = condition_names[cond],
+    t_value          = round(tt$statistic, 2),
+    df               = round(tt$parameter, 0),
+    p_value          = round(tt$p.value, 4),
+    Mean_reward      = round(tt$estimate, 2),
+    Baseline_reward  = round(baseline_lookup[cond], 2)
+  )
+})
+
+t_test_summary %>%
+  mutate(p_value = ifelse(p_value < .001, "< .001", as.character(p_value))) %>%
+  kable(format = "html", caption = "One-sample t-tests: participant rewards vs. baseline") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"), font_size = 14) %>%
+  column_spec(1, bold = TRUE) %>%
+  add_header_above(c(" " = 1, "T-Test Results" = 5))
+```
+
+## 4.4 Pairwise condition comparisons
+
+```{r pairwise-t-tests}
+conf_matrix <- matrix("", nrow = 6, ncol = 6,
+                      dimnames = list(paste("Cond", 1:6), paste("Cond", 1:6)))
+
+for (i in 1:6) {
+  for (j in 1:6) {
+    if (i != j) {
+      c1   <- data_by_condition[data_by_condition$cond_order == i, ]$Rewards
+      c2   <- data_by_condition[data_by_condition$cond_order == j, ]$Rewards
+      tt   <- t.test(c1, c2, paired = TRUE)
+      diff <- mean(c1 - c2)
+      conf_matrix[i, j] <- paste0("Δ=", round(diff, 1), " (p=", round(tt$p.value, 3), ")")
+    }
+  }
+}
+
+conf_matrix %>%
+  kable(format = "html", caption = "Pairwise paired t-tests (mean difference, p-value)") %>%
+  kable_styling(full_width = FALSE, font_size = 11, bootstrap_options = "striped")
+```
+
+---
+
+# 5. Model comparison
+
+```{r build-phase-data}
+data_by_phase <- data.frame(
+  upi       = character(),
+  condition = character(),
+  phase     = character(),
+  rewards   = numeric(),
+  linearity = character(),
+  slider    = numeric(),
+  stringsAsFactors = TRUE
+)
+
+for (i in seq_len(nrow(data_by_condition))) {
+  cond <- data_by_condition[i, ]
+  lin  <- ifelse(cond$cond_order %in% c(1, 4), "Linear", "Nonlinear")
+
+  for (phase_info in list(list("Easy", 0,  20), list("Hard", 21, 40))) {
+    label <- phase_info[[1]]; lo <- phase_info[[2]]; hi <- phase_info[[3]]
+    sub <- data_by_trial[data_by_trial$upi == cond$upi &
+                         data_by_trial$cond == cond$cond_order &
+                         data_by_trial$results_counts >= lo &
+                         data_by_trial$results_counts <= hi, ]
+    if (nrow(sub) == 0) next
+
+    rew <- sub[nrow(sub), ]$results_cum_bonus - sub[1, ]$results_cum_bonus
+    sl  <- nrow(sub[sub$n_sliders == 1, ]) /
+           (nrow(sub[sub$n_sliders == 2, ]) + nrow(sub[sub$n_sliders == 1, ]))
+
+    data_by_phase <- rbind(data_by_phase,
+      data.frame(upi = cond$upi, condition = cond$cond_order, phase = label,
+                 rewards = rew, linearity = lin, slider = sl, stringsAsFactors = TRUE))
+  }
+}
+
+data_by_phase$condition <- as.factor(data_by_phase$condition)
+```
+
+```{r phase-difficulty}
+phase1_diff <- data_by_trial[2:21,  ]$results_rewards
+phase2_diff <- data_by_trial[22:41, ]$results_rewards
+cat("Mean absolute target change — Easy phase:", round(mean(abs(diff(phase1_diff))), 2), "\n")
+cat("Mean absolute target change — Hard phase:", round(mean(abs(diff(phase2_diff))), 2), "\n")
+```
+
+```{r prediction-errors-test}
+t.test(data_by_condition$linear_prediction_errors, data_by_condition$predictions)
+```
+
+---
+
+# 6. Slider behaviour
+
+## 6.1 Slider use by condition
+
+```{r slider-by-condition, fig.width=9, fig.height=4}
+data_by_trial$n_sliders <- as.factor(data_by_trial$n_sliders)
+
+data_summary <- data_by_trial %>%
+  group_by(n_sliders, cond) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(cond) %>%
+  mutate(percentage = count / sum(count))
+
+ggplot(data_summary, aes(fill = n_sliders, y = percentage, x = cond)) +
+  geom_bar(position = "stack", stat = "identity") +
+  scale_x_continuous(breaks = 1:6,
+    labels = c("Lin×Add", "Exp×Add", "Quad×Add",
+               "Lin×Mul", "Exp×Mul", "Quad×Mul")) +
+  labs(title  = "Proportion of Slider Moves by Condition",
+       x      = "Condition",
+       y      = "Proportion",
+       fill   = "Sliders moved") +
+  theme_minimal(base_size = 13)
+```
+
+## 6.2 Mixed model: slider use ~ linearity (by phase)
+
+```{r slider-linearity-model}
+model_slider_linearity <- lmer(slider ~ linearity + (1 | upi), data = data_by_phase)
+summary(model_slider_linearity)
+par(mfrow = c(1, 2))
+qqnorm(resid(model_slider_linearity)); hist(resid(model_slider_linearity))
+```
+
+## 6.3 Mixed model: slider use ~ condition
+
+```{r slider-condition-model}
+model_slider_cond <- lmer(slider ~ condition + (1 | upi), data = data_by_phase)
+summary(model_slider_cond)
+```
+
+## 6.4 Slider use ~ combination rule × linearity
+
+```{r slider-lm}
+data_by_condition$cond_order <- as.factor(data_by_condition$cond_order)
+model_slider_lm <- lm(slider ~ interaction * linearity, data = data_by_condition)
+summary(model_slider_lm)
+```
+
+## 6.5 Monotonicity × combination rule effect on two-slider use
+
+```{r two-slider-model}
+data_by_condition$monotonicity <- as.factor(data_by_condition$monotonicity)
+data_by_condition$interaction  <- as.factor(data_by_condition$interaction)
+contrasts(data_by_condition$monotonicity) <- contr.sum(nlevels(data_by_condition$monotonicity))
+contrasts(data_by_condition$interaction)  <- contr.sum(nlevels(data_by_condition$interaction))
+
+model_two_sliders <- lm(num_two_sliders ~ monotonicity * interaction, data = data_by_condition)
+summary(model_two_sliders)
+```
+
+## 6.6 Phase effects on slider use and rewards
+
+```{r phase-models}
+model_slider_phase <- lmer(slider  ~ phase + (1 | upi),              data = data_by_phase)
+model_reward_phase <- lmer(rewards ~ phase + (1 | upi) + (1 | condition), data = data_by_phase)
+
+summary(model_slider_phase)
+qqnorm(resid(model_slider_phase)); hist(resid(model_slider_phase))
+
+summary(model_reward_phase)
+qqnorm(resid(model_reward_phase)); hist(resid(model_reward_phase))
+```
+
+## 6.7 Single-slider stickiness
+
+```{r stickiness}
+stickiness_est <- numeric(nrow(data_by_participant))
+
+for (n in seq_len(nrow(data_by_participant))) {
+  trials    <- subset(data_by_trial, upi == data_by_participant$upi[n])
+  successes <- sum(trials$same_slider  == TRUE, na.rm = TRUE)
+  total     <- sum(trials$single_slider == TRUE, na.rm = TRUE)
+  if (total > 0) {
+    stickiness_est[n] <- binom.test(successes, total, p = 0.5)$estimate
+  } else {
+    stickiness_est[n] <- NA
+  }
+}
+
+ggplot(data.frame(est = stickiness_est), aes(x = est)) +
+  geom_histogram(bins = 30, fill = "skyblue", colour = "black") +
+  geom_vline(xintercept = 0.5, colour = "red", linetype = "dashed", linewidth = 1) +
+  labs(title = "Stickiness: P(same slider | single-slider move)",
+       x = "Estimated probability", y = "Frequency") +
+  theme_minimal(base_size = 13)
+```
+
+## 6.8 Two-slider preference (binomial test)
+
+```{r two-slider-preference}
+two_slider_est <- numeric(nrow(data_by_participant))
+
+for (n in seq_len(nrow(data_by_participant))) {
+  trials    <- subset(data_by_trial, upi == data_by_participant$upi[n])
+  successes <- nrow(subset(trials, results_x_act == 1 & results_y_act == 1))
+  total     <- nrow(subset(trials, results_x_act == 1 | results_y_act == 1))
+  if (total > 0) {
+    two_slider_est[n] <- binom.test(successes, total, p = 0.066)$estimate
+  } else {
+    two_slider_est[n] <- NA
+  }
+}
+
+ggplot(data.frame(est = two_slider_est), aes(x = est)) +
+  geom_histogram(bins = 30, fill = "skyblue", colour = "black") +
+  geom_vline(xintercept = 0.5, colour = "red", linetype = "dashed", linewidth = 1) +
+  labs(title = "Two-slider use: estimated probability per participant",
+       x = "Estimated probability", y = "Frequency") +
+  theme_minimal(base_size = 13)
+
+# group-level chi-square
+obs_group  <- colSums(cbind(data_by_participant$num_one_slider, data_by_participant$num_two_sliders))
+chisq.test(obs_group, p = c(0.0066, 0.9934))
+```
+
+---
+
+# 7. Prediction errors
+
+## 7.1 Score vs prediction error
+
+```{r score-vs-error, fig.width=7, fig.height=5}
+ggplot(data_by_participant, aes(x = score, y = prediction_errors)) +
+  geom_point(colour = "lightblue", alpha = 0.7) +
+  geom_smooth(method = "lm", colour = "pink", se = TRUE) +
+  labs(title = "Score vs. Prediction Error",
+       x = "Score", y = "Prediction Error") +
+  theme_minimal(base_size = 13)
+
+cor.test(data_by_participant$score, data_by_participant$prediction_errors, method = "pearson")
+```
+
+## 7.2 One-slider proportion vs prediction error
+
+```{r slider-vs-error}
+model_slider_error <- lm(prediction_errors ~ one_slider_prop, data = data_by_participant)
+summary(model_slider_error)
+```
+
+## 7.3 Prediction errors mixed model
+
+```{r prediction-errors-model}
+model_pred_errors <- lmer(predictions ~ cond_order + (1 | upi), data = data_by_condition)
+summary(model_pred_errors)
+```
+
+---
+
+# 8. Hit rate model (reward ~ slider use)
+
+```{r hit-rate-model}
+success_lm <- afex::mixed(reward ~ n_sliders * score + (1 | upi), data = data_by_trial)
+summary(success_lm)
+```
+
+---
+
+# 9. Appendix: helper functions
+
+```{r true-functions}
+linear_sum      <- function(x, y) as.integer(0.5 * x + 0.5 * y)
+exp_sum         <- function(x, y) as.integer(1.017^x + 1.017^y)
+quadratic_sum   <- function(x, y) as.integer((0.091*x - 15)^2 + (0.091*y - 15)^2)
+linear_product  <- function(x, y) as.integer(0.056*x * 0.056*y)
+exp_product     <- function(x, y) as.integer((1.01^x) * (1.01^y))
+quadratic_product <- function(x, y) as.integer(((-4.17/150)*x + 4.17)^2 *
+                                                ((-4.17/150)*y + 4.17)^2)
+
+compute_target_region <- function(i) {
+  if (i <= 30) sin(pi / 20   * i) * 100 + 150
+  else         sin(pi / 20.7 * i) * 130 + 150
+}
+
+generate_expected_errors <- function(ans) {
+  expected_error <- 0
+  for (i in seq_along(ans)) {
+    errors <- abs(0:300 - ans[i])
+    expected_error <- expected_error + sum(errors) / 301
+  }
+  expected_error
+}
+```
